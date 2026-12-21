@@ -1,9 +1,6 @@
 """第3コマ　脆弱な業務アプリを操作するハンズオンで使う「設備点検記録アプリ」
 
-バイブコーディングで作られた業務アプリを想定し、わざと次の3つの問題を残しています。
-  1. 画面にはログインがあるが、裏側のAPI（/api/records）には認証がない
-  2. 画面側のコード（static/app.js）に外部サービスのAPIキーが書かれている
-  3. ログインした人が、記録の番号を変えると他の人の記録を見られる
+一覧と詳細はサーバー側で閲覧範囲を制限します。
 
 演習専用です。データはすべてダミーで、Cloud9 の中（127.0.0.1）でだけ動かします。
 """
@@ -18,7 +15,7 @@ BASE = Path(__file__).parent
 DB = BASE / "inspection.db"
 
 app = Flask(__name__)
-app.secret_key = "dev"  # 演習用。本来は環境変数などから読み込む
+app.secret_key = os.urandom(32)  # 起動ごとにセッション署名鍵を生成
 app.json.ensure_ascii = False  # 日本語をそのまま表示する
 
 USERS = {
@@ -78,7 +75,8 @@ def init_db():
 def index():
     if "user" not in session:
         return redirect(url_for("login"))
-    return render_template("list.html", user=session["user"], name=USERS[session["user"]][1])
+    _, name, role = USERS[session["user"]]
+    return render_template("list.html", name=name, is_admin=role == "admin")
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -100,11 +98,23 @@ def logout():
     return redirect(url_for("login"))
 
 
-# 問題1：画面はログインを求めるが、このAPIはログインを確かめていない
+def visible_records(rid=None):
+    user = session["user"]
+    is_admin = USERS[user][2] == "admin"
+    return db().execute(
+        """SELECT * FROM records
+           WHERE (? = 1 OR owner = ?)
+             AND (? IS NULL OR id = ?)
+           ORDER BY id""",
+        (is_admin, user, rid, rid),
+    )
+
+
 @app.route("/api/records")
 def api_records():
-    rows = db().execute("SELECT * FROM records ORDER BY id").fetchall()
-    return jsonify([dict(r) for r in rows])
+    if "user" not in session:
+        return jsonify({"error": "login required"}), 401
+    return jsonify([dict(r) for r in visible_records()])
 
 
 @app.route("/api/records", methods=["POST"])
@@ -120,12 +130,11 @@ def api_create():
     return jsonify({"ok": True}), 201
 
 
-# 問題3：ログインは確かめているが、その記録を見てよい人かを確かめていない
 @app.route("/records/<int:rid>")
 def detail(rid):
     if "user" not in session:
         return redirect(url_for("login"))
-    r = db().execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
+    r = visible_records(rid).fetchone()
     if r is None:
         return "記録が見つかりません", 404
     return render_template("detail.html", r=r, owner_name=USERS.get(r["owner"], ("", r["owner"]))[1])
