@@ -1,247 +1,112 @@
-import io
+import json
 import os
 import secrets
-import smtplib
 import sqlite3
-import ssl
-from datetime import date
-from email.message import EmailMessage
+import time
+from contextlib import closing
 from pathlib import Path
 
-if __name__ == '__main__':
-    from runtime import ensure_python
-    ensure_python(__file__)
+from flask import Flask, abort, render_template, request, session
 
-from flask import (Flask, Response, abort, flash, g, redirect, render_template,
-                   request, session)
-from werkzeug.security import check_password_hash, generate_password_hash
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.environ["SECRET_KEY"],
+    DATABASE=Path.home() / "typing.sqlite3",
+    SESSION_COOKIE_SAMESITE="Strict",
+    MAX_CONTENT_LENGTH=8192,
+)
 
-try:
-    from PIL import Image, ImageOps
-except ModuleNotFoundError as exc:
-    if exc.name != "PIL":
-        raise
-    Image = ImageOps = None
-
-app = Flask(__name__, static_folder=None)
-app.config.update(SECRET_KEY=os.environ['SECRET_KEY'], SESSION_COOKIE_SAMESITE='Lax',
-                  MAX_CONTENT_LENGTH=3*1024**2, DATABASE=Path(app.root_path)/'records.db')
-RESULTS = ('正常', '要注意', '異常')
-
-
-def db():
-    if 'db' not in g:
-        g.db = sqlite3.connect(app.config['DATABASE'])
-        g.db.row_factory = sqlite3.Row
-    return g.db
-
-
-@app.teardown_appcontext
-def close(error):
-    if 'db' in g:
-        g.db.close()
+WORDS = [
+    ("千本桜", "senbonzakura"), ("メルト", "meruto"),
+    ("みっくみくにしてあげる", "mikkumikunisiteageru"),
+    ("ワールドイズマイン", "wa-rudoizumain"), ("ロキ", "roki"),
+    ("マトリョシカ", "matoryosika"), ("ローリンガール", "ro-ringa-ru"),
+    ("夜咄ディセイブ", "yobanasidiseibu"), ("ダブルラリアット", "dabururariatto"),
+    ("天ノ弱", "amanozyaku"), ("モザイクロール", "mozaikuro-ru"),
+    ("ハッピーシンセサイザ", "happi-sinsesaiza"), ("テレキャスタービーボーイ", "terekyasuta-bi-bo-i"),
+    ("うぽつ", "upotu"), ("わこつ", "wakotu"), ("弾幕注意", "danmakutyuui"),
+    ("ここすき", "kokosuki"), ("神調教", "kamityoukyou"),
+    ("歌ってみた", "utattemita"), ("踊ってみた", "odottemita"),
+    ("演奏してみた", "ensousitemita"), ("職人さんありがとう", "syokuninsanarigatou"),
+    ("もっと評価されるべき", "mottohyoukasarerubeki"), ("草不可避", "kusafukahi"),
+    ("ネギを振る", "negiwohuru"), ("驚異の中毒性", "kyouinotyuudokusei"),
+]
 
 
-def initialize():
-    with app.app_context(), db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, digest TEXT);
-        CREATE TABLE IF NOT EXISTS records(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT, equipment TEXT,
-          day TEXT, result TEXT, notes TEXT, photo BLOB, pending TEXT);
-        """)
-        for name in ('admin', 'staff1', 'staff2'):
-            if con.execute('SELECT 1 FROM users WHERE name=?', (name,)).fetchone():
-                continue
-            value = os.getenv(name.upper()+'_PASSWORD')
-            if not value:
-                value = secrets.token_urlsafe(12)
-                print('初回ログイン', name, value, flush=True)
-            con.execute('INSERT INTO users VALUES (?,?)', (name, generate_password_hash(value)))
+def database():
+    db = sqlite3.connect(app.config["DATABASE"])
+    db.execute("""CREATE TABLE IF NOT EXISTS games (
+        id TEXT PRIMARY KEY, name TEXT, started REAL, words TEXT, score INTEGER
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS scores ON games(score)")
+    return db
 
 
-@app.before_request
-def authorize():
-    if request.endpoint is None:
-        return
-    g.user = session.get('user')
-    g.admin = g.user == 'admin'
-    if request.endpoint not in ('login', 'ping') and not g.user:
-        return redirect('/login')
-    if request.endpoint in ('admin', 'delete', 'retry') and not g.admin:
-        abort(403)
-    if request.method == 'POST' and (not session.get('csrf') or
-            request.form.get('csrf') != session['csrf']):
-        abort(403)
-    if 'rid' in request.view_args:
-        g.row = db().execute('SELECT * FROM records WHERE id=?',
-                             (request.view_args['rid'],)).fetchone()
-        if not g.row:
-            abort(404)
-        if not g.admin and g.row['owner'] != g.user:
-            abort(403)
-
-
-@app.after_request
-def private(response):
-    response.headers['Cache-Control'] = 'no-store'
-    response.headers['X-Content-Type-Options'] = 'nosniff'
-    response.headers['X-Frame-Options'] = 'DENY'
-    return response
-
-
-@app.get('/ping')
+@app.get("/ping")
 def ping():
-    return {'status': 'ok', 'version': os.getenv('APP_VERSION')}
+    return dict(status="ok", version=os.getenv("APP_VERSION", ""))
 
 
-@app.route('/login', methods=['GET','POST'])
-def login():
-    session.setdefault('csrf', secrets.token_urlsafe())
-    if request.method == 'POST':
-        row = db().execute('SELECT * FROM users WHERE name=?', (request.form['name'],)).fetchone()
-        if row and check_password_hash(row['digest'], request.form['password']):
-            session.clear()
-            session.update(user=row['name'], csrf=secrets.token_urlsafe())
-            return redirect('/')
-        flash('ユーザー名またはパスワードが違います')
-    return render_template('index.html', mode='login')
-
-
-@app.post('/logout')
-def logout():
-    session.clear()
-    return redirect('/login')
-
-
-@app.get('/admin')
-def admin():
-    return index()
-
-
-@app.get('/')
-@app.get('/api/records')
+@app.get("/")
 def index():
-    q = request.args.get('q','').strip()
-    rows = db().execute("""SELECT id,owner,equipment,day,result,notes,
-        pending IS NOT NULL AS unsent, photo IS NOT NULL AS has_photo FROM records
-        WHERE (? OR owner=?) AND instr(lower(equipment),lower(?))>0
-        ORDER BY day DESC,id DESC""", (g.admin,g.user,q)).fetchall()
-    if request.path == '/api/records':
-        return app.json.response([dict(row) for row in rows])
-    return render_template('index.html', mode='list', rows=rows, q=q)
+    return render_template("index.html")
 
 
-def picture():
-    upload = request.files.get('photo')
-    if not upload or not upload.filename:
-        return g.row['photo'] if 'row' in g else None
-    kind = {'.jpg':'JPEG','.jpeg':'JPEG','.png':'PNG','.webp':'WEBP'}.get(
-        Path(upload.filename).suffix.lower())
-    data = upload.read(2*1024**2+1)
-    if len(data)>2*1024**2:
-        abort(413)
-    if not kind:
+def field(key):
+    data = request.get_json()
+    if not isinstance(data, dict) or not isinstance(data.get(key), str):
         abort(400)
-    if Image is None:
-        abort(503)
-    try:
-        with Image.open(io.BytesIO(data), formats=[kind]) as im:
-            if im.width*im.height > 24000000:
-                abort(400)
-            im.thumbnail((1600,1600))
-            image = ImageOps.exif_transpose(im).convert('RGB')
-            image.info.clear()
-            out = io.BytesIO()
-            image.save(out,'JPEG',quality=86)
-            return out.getvalue()
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    return data[key]
+
+
+@app.post("/start")
+def start():
+    name = field("name").strip()
+    if not name or len(name) > 16 or not name.isprintable():
         abort(400)
+    game = secrets.token_hex(16)
+    words = secrets.SystemRandom().sample(WORDS, len(WORDS))
+    now = time.time()
+    with closing(database()) as db, db:
+        db.execute("DELETE FROM games WHERE score IS NULL AND started < ?", (now - 60,))
+        db.execute("INSERT INTO games VALUES (?, ?, ?, ?, NULL)",
+                   (game, name, now, json.dumps(words)))
+    session["game"] = game
+    return dict(words=words, game=game)
 
 
-def notify(rid):
-    row = db().execute('SELECT * FROM records WHERE id=? AND pending IS NOT NULL',(rid,)).fetchone()
-    if not row:
-        return
-    try:
-        msg = EmailMessage()
-        msg['To'] = os.environ['ADMIN_EMAIL']
-        msg['From'] = os.environ['SMTP_FROM']
-        msg['Subject'] = f'設備点検で異常を検出 #{rid}'
-        msg.set_content(f"{row['equipment']} / {row['day']} / {row['owner']}\n{row['notes']}")
-        with smtplib.SMTP(os.environ['SMTP_HOST'], int(os.getenv('SMTP_PORT','587')), timeout=5) as smtp:
-            smtp.starttls(context=ssl.create_default_context())
-            if os.getenv('SMTP_USER'):
-                smtp.login(os.environ['SMTP_USER'], os.environ['SMTP_PASSWORD'])
-            smtp.send_message(msg)
-    except (KeyError, OSError, ValueError, smtplib.SMTPException):
-        flash('メール未送信。管理者は SMTP 設定を確認して再送してください。')
-        return
-    with db() as con:
-        con.execute('UPDATE records SET pending=NULL WHERE id=? AND pending=?',(rid,row['pending']))
-    flash('管理者宛のメールを送信しました')
-
-
-@app.post('/records/<int:rid>/retry')
-def retry(rid):
-    notify(rid)
-    return redirect(f'/records/{rid}')
-
-
-@app.route('/new', methods=['GET','POST'])
-@app.route('/records/<int:rid>/edit', methods=['GET','POST'])
-def edit(rid=None):
-    if g.admin:
+@app.post("/finish")
+def finish():
+    if "game" not in session:
+        abort(401)
+    if field("game") != session["game"]:
         abort(403)
-    if request.method == 'GET':
-        return render_template('index.html',mode='form',r=g.get('row') or
-                               dict(day=date.today().isoformat()), results=RESULTS)
-    name, day, result, notes = (request.form[k].strip() for k in ('equipment','day','result','notes'))
-    try:
-        day = date.fromisoformat(day).isoformat()
-    except ValueError:
+    keys = field("keys")
+    if len(keys) > 3000 or any(k not in "abcdefghijklmnopqrstuvwxyz-" for k in keys):
         abort(400)
-    if not name or len(name)>120 or result not in RESULTS or len(notes)>4000:
-        abort(400)
-    alert = result == '異常' and (rid is None or g.row['result'] != '異常')
-    pending = None
-    if result == '異常':
-        pending = secrets.token_hex(16) if alert else g.row['pending']
-    values = (name,day,result,notes,picture(),pending)
-    with db() as con:
-        if rid is None:
-            rid = con.execute("""INSERT INTO records
-                (equipment,day,result,notes,photo,pending,owner) VALUES(?,?,?,?,?,?,?)""",
-                values+(g.user,)).lastrowid
-        else:
-            con.execute("""UPDATE records SET equipment=?,day=?,result=?,notes=?,photo=?,pending=?
-                        WHERE id=? AND owner=?""", values+(rid,g.user))
-    flash('保存しました')
-    if alert:
-        notify(rid)
-    return redirect(f'/records/{rid}')
+    with closing(database()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT started, words, score FROM games WHERE id = ?",
+                         (session["game"],)).fetchone()
+        if not row:
+            abort(404)
+        started, words, score = row
+        if score is not None or not 30 <= time.time() - started <= 40:
+            abort(409)
+        target = "".join(word for _, word in json.loads(words))
+        correct = 0
+        for key in keys:
+            if key == target[correct % len(target)]:
+                correct += 1
+        accuracy = correct / max(len(keys), 1)
+        score = round(correct * 2 * accuracy)
+        db.execute("UPDATE games SET score = ? WHERE id = ?", (score, session["game"]))
+        rank = db.execute("SELECT count(*) + 1 FROM games WHERE score > ?", (score,)).fetchone()[0]
+        total = db.execute("SELECT count(score) FROM games").fetchone()[0]
+    session.clear()
+    return dict(score=score, rank=rank, total=total, speed=correct * 2,
+                accuracy=round(accuracy * 100, 1))
 
 
-@app.get('/records/<int:rid>')
-def detail(rid):
-    return render_template('index.html',mode='detail',r=g.row)
-
-
-@app.get('/records/<int:rid>/photo')
-def photo(rid):
-    if not g.row['photo']:
-        abort(404)
-    return Response(g.row['photo'],mimetype='image/jpeg')
-
-
-@app.post('/records/<int:rid>/delete')
-def delete(rid):
-    with db() as con:
-        con.execute('DELETE FROM records WHERE id=?',(rid,))
-    flash('削除しました')
-    return redirect('/')
-
-
-if __name__ == '__main__':
-    initialize()
-    app.run(host='127.0.0.1', port=8080, debug=False)
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=8080)
