@@ -16,10 +16,14 @@ from flask import (Flask, Response, abort, flash, g, redirect, render_template,
                    request, session)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from PIL import Image, ImageOps
+try:
+    from PIL import Image, ImageOps
+except ModuleNotFoundError as exc:
+    if exc.name != "PIL":
+        raise
+    Image = ImageOps = None
 
 app = Flask(__name__, static_folder=None)
-os.environ.setdefault('SECRET_KEY', secrets.token_hex(32))
 app.config.update(SECRET_KEY=os.environ['SECRET_KEY'], SESSION_COOKIE_SAMESITE='Lax',
                   MAX_CONTENT_LENGTH=3*1024**2, DATABASE=Path(app.root_path)/'records.db')
 RESULTS = ('正常', '要注意', '異常')
@@ -62,7 +66,7 @@ def authorize():
         return
     g.user = session.get('user')
     g.admin = g.user == 'admin'
-    if request.endpoint != 'login' and not g.user:
+    if request.endpoint not in ('login', 'ping') and not g.user:
         return redirect('/login')
     if request.endpoint in ('admin', 'delete', 'retry') and not g.admin:
         abort(403)
@@ -84,6 +88,11 @@ def private(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     return response
+
+
+@app.get('/ping')
+def ping():
+    return {'status': 'ok', 'version': os.getenv('APP_VERSION')}
 
 
 @app.route('/login', methods=['GET','POST'])
@@ -134,6 +143,8 @@ def picture():
         abort(413)
     if not kind:
         abort(400)
+    if Image is None:
+        abort(503)
     try:
         with Image.open(io.BytesIO(data), formats=[kind]) as im:
             if im.width*im.height > 24000000:
