@@ -8,3 +8,4 @@ infra/config.env
 infra/students.csv
 CHANGES.md
 infra/CHANGES.md
+/.venv/

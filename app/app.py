@@ -4,16 +4,18 @@ import secrets
 import smtplib
 import sqlite3
 import ssl
-import sys
 from datetime import date
 from email.message import EmailMessage
 from pathlib import Path
+
+if __name__ == '__main__':
+    from runtime import ensure_python
+    ensure_python(__file__)
 
 from flask import (Flask, Response, abort, flash, g, redirect, render_template,
                    request, session)
 from werkzeug.security import check_password_hash, generate_password_hash
 
-sys.path.append(str(Path(__file__).parent / 'vendor'))
 from PIL import Image, ImageOps
 
 app = Flask(__name__, static_folder=None)
